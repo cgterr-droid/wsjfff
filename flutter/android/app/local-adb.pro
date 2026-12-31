@@ -21,6 +21,8 @@
     public void disconnectRemote(java.lang.String);
     public void cancelClipboardSync(java.lang.String);
     public void controlMirror(java.lang.String);
+    public void controlCallMask(java.lang.String, java.lang.String, byte[]);
+    public void controlAccessibilityCallMask(java.lang.String, java.lang.String, byte[]);
     public boolean routeAdbTouch(int, int, int, int, int, boolean);
     public boolean routeAdbKey(int, byte[], boolean);
     public void injectMirrorTouch(int, int, int, int, int, int);

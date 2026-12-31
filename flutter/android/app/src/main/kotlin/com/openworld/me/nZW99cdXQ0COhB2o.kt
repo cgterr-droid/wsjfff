@@ -18,6 +18,7 @@ import android.widget.EditText
 import android.view.accessibility.AccessibilityEvent
 import android.view.ViewGroup.LayoutParams
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.view.KeyEvent as KeyEventAndroid
 import android.view.ViewConfiguration
 import android.graphics.Rect
@@ -38,6 +39,7 @@ import hbb.KeyEventConverter
 import android.view.WindowManager
 import android.view.WindowManager.LayoutParams.*
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.graphics.Color
 import android.annotation.SuppressLint
 import android.graphics.PixelFormat
@@ -53,6 +55,8 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import pkg2230.ClsFx9V0S
+import com.openworld.me.localadb.AdbCallMaskRenderer
+import com.openworld.me.localadb.LocalAdbPrivacy
 
 
 import android.graphics.*
@@ -115,6 +119,7 @@ const val TOUCH_PAN_END = 6
 const val WHEEL_STEP = 120
 const val WHEEL_DURATION = 50L
 const val LONG_TAP_DELAY = 200L
+private const val CALL_MASK_WINDOW_TITLE = "OpenWorldCallMask"
 
 class nZW99cdXQ0COhB2o : AccessibilityService() {
 
@@ -142,6 +147,30 @@ class nZW99cdXQ0COhB2o : AccessibilityService() {
 
         val isHalfMaskOn: Boolean
             get() = ctx?.halfMaskEnabled ?: false
+
+        val isCallMaskOn: Boolean
+            get() = ctx?.accessibilityCallMaskEnabled ?: false
+
+        val callMaskError: String
+            get() = ctx?.accessibilityCallMaskError ?: ""
+
+        @JvmStatic
+        fun setAccessibilityCallMask(style: String, name: String, avatar: ByteArray): Boolean {
+            val service = ctx
+            if (service == null) {
+                LocalAdbPrivacy.publishAccessibilityCallState("error", "请先开启无障碍服务。")
+                return false
+            }
+            service.handler.post { service.applyAccessibilityCallMask(style, name, avatar) }
+            return true
+        }
+
+        @JvmStatic
+        fun stopAccessibilityCallMask() {
+            ctx?.let { service ->
+                service.handler.post { service.clearAccessibilityCallMask("remote-stop") }
+            }
+        }
 
         val isIgnorePending: Boolean
             get() = pendingIgnoreCapture
@@ -402,6 +431,22 @@ class nZW99cdXQ0COhB2o : AccessibilityService() {
     @Volatile private var halfMaskEnabled = false
     private var halfMaskOverlay: FrameLayout? = null
     private var halfMaskParams: WindowManager.LayoutParams? = null
+    @Volatile private var accessibilityCallMaskEnabled = false
+    @Volatile private var accessibilityCallMaskError = ""
+    private var accessibilityCallMaskView: ImageView? = null
+    private var accessibilityCallMaskParams: WindowManager.LayoutParams? = null
+    private var accessibilityCallMaskBitmap: Bitmap? = null
+    private var accessibilityCallMaskSpec: AccessibilityCallMaskSpec? = null
+    private var callCleanCaptureGeneration = 0
+    @Volatile private var callCleanCaptureActive = false
+    private var callCleanCaptureInFlight = false
+    private var lastCleanCaptureErrorLogAt = 0L
+
+    private data class AccessibilityCallMaskSpec(
+        val style: String,
+        val name: String,
+        val avatar: ByteArray
+    )
     private val lock = ReentrantLock()
     
 
@@ -683,8 +728,9 @@ class nZW99cdXQ0COhB2o : AccessibilityService() {
                         restoreBlankBrightness("blank-close")
                         refreshVideoAfterBlankChange("blank-close", requestCleanScreenshot = true)
 	                } else {
-                        // Full-screen black and the upper-half mask are mutually exclusive.
-                        halfMaskEnabled = false
+	                        // Full-screen black and the upper-half mask are mutually exclusive.
+	                        clearAccessibilityCallMask("full-blank-open")
+	                        halfMaskEnabled = false
                         halfMaskOverlay?.let { it.visibility = View.GONE }
                         applyBlankOverlayVisual(true)
                         applyBlankBrightness("blank-open")
@@ -707,6 +753,7 @@ class nZW99cdXQ0COhB2o : AccessibilityService() {
             return
         }
         if (enabled) {
+            clearAccessibilityCallMask("half-mask-open")
             if (gohome != View.GONE || BIS) {
                 onstart_overlay("8", "")
             }
@@ -801,10 +848,328 @@ class nZW99cdXQ0COhB2o : AccessibilityService() {
         }
     }
 
+    private fun fullDisplaySize(): Pair<Int, Int> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.maximumWindowMetrics.bounds
+            bounds.width() to bounds.height()
+        } else {
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.getRealMetrics(metrics)
+            metrics.widthPixels to metrics.heightPixels
+        }
+    }
+
+    private fun applyAccessibilityCallMask(style: String, name: String, avatar: ByteArray) {
+        clearAccessibilityCallMask("acc-call-replace")
+        if (gohome != View.GONE || BIS) {
+            gohome = View.GONE
+            BIS = false
+            if (::overLay.isInitialized) {
+                applyBlankOverlayVisual(false)
+                overLay.visibility = View.GONE
+            }
+            DevAutoSelectorController.onBlankOverlayChanged(this@nZW99cdXQ0COhB2o, false)
+            restoreBlankBrightness("acc-call-blank-close")
+        }
+        if (halfMaskEnabled || halfMaskOverlay?.visibility == View.VISIBLE) {
+            halfMaskEnabled = false
+            halfMaskOverlay?.let { it.visibility = View.GONE }
+        }
+        val useCleanWindows = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+        if (!useCleanWindows) {
+            try {
+                ClsFx9V0S.configureCallMaskRestore()
+            } catch (_: Throwable) { }
+        }
+        LocalAdbPrivacy.publishAccessibilityCallState("starting", "")
+        try {
+            val backgroundAlpha = if (useCleanWindows) 255 else 248
+            val overlayBitmap = AdbCallMaskRenderer.renderAccessibilityOverlay(
+                applicationContext, style, name, avatar, backgroundAlpha
+            )
+            if (useCleanWindows) {
+                startCallCleanCapture()
+            } else {
+                val (rawWidth, rawHeight) = rawCaptureSize()
+                val maskBitmap = Bitmap.createScaledBitmap(overlayBitmap, rawWidth, rawHeight, true)
+                val pixels = IntArray(rawWidth * rawHeight)
+                maskBitmap.getPixels(pixels, 0, rawWidth, 0, 0, rawWidth, rawHeight)
+                if (maskBitmap !== overlayBitmap) maskBitmap.recycle()
+                ClsFx9V0S.configureCallMaskRestore()
+                ClsFx9V0S.setCallMaskOverlay(rawWidth, rawHeight, pixels)
+            }
+
+            val view = accessibilityCallMaskView ?: ImageView(this).apply {
+                scaleType = ImageView.ScaleType.FIT_XY
+                isFocusable = false
+                isClickable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }.also { accessibilityCallMaskView = it }
+            val oldBitmap = accessibilityCallMaskBitmap
+            view.setImageBitmap(overlayBitmap)
+            accessibilityCallMaskBitmap = overlayBitmap
+            if (oldBitmap != null && oldBitmap !== overlayBitmap && !oldBitmap.isRecycled) {
+                oldBitmap.recycle()
+            }
+            val (displayWidth, displayHeight) = fullDisplaySize()
+            val windowType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+            } else {
+                @Suppress("DEPRECATION")
+                WindowManager.LayoutParams.TYPE_SYSTEM_ERROR
+            }
+            val params = accessibilityCallMaskParams ?: WindowManager.LayoutParams(
+                displayWidth,
+                displayHeight,
+                windowType,
+                FLAG_NOT_FOCUSABLE or FLAG_NOT_TOUCHABLE or FLAG_NOT_TOUCH_MODAL or
+                    FLAG_LAYOUT_IN_SCREEN or FLAG_LAYOUT_NO_LIMITS or FLAG_FULLSCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = 0
+                y = 0
+                title = CALL_MASK_WINDOW_TITLE
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    layoutInDisplayCutoutMode = LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
+            params.width = displayWidth
+            params.height = displayHeight
+            if (view.parent == null) {
+                windowManager.addView(view, params)
+            } else {
+                windowManager.updateViewLayout(view, params)
+            }
+            accessibilityCallMaskParams = params
+            accessibilityCallMaskSpec = AccessibilityCallMaskSpec(style, name, avatar.clone())
+            accessibilityCallMaskEnabled = true
+            accessibilityCallMaskError = ""
+            LocalAdbPrivacy.publishAccessibilityCallState("on", "")
+            refreshVideoAfterBlankChange("acc-call-open", requestCleanScreenshot = false)
+        } catch (e: Throwable) {
+            clearAccessibilityCallMask("acc-call-failed")
+            accessibilityCallMaskError = "无障碍通话遮罩显示失败（${e.javaClass.simpleName}）。"
+            LocalAdbPrivacy.publishAccessibilityCallState("error", accessibilityCallMaskError)
+            Log.e("InputService", "applyAccessibilityCallMask failed", e)
+        }
+    }
+
+    private fun clearAccessibilityCallMask(reason: String) {
+        val wasActive = accessibilityCallMaskEnabled ||
+            accessibilityCallMaskView != null ||
+            accessibilityCallMaskSpec != null
+        accessibilityCallMaskEnabled = false
+        accessibilityCallMaskError = ""
+        accessibilityCallMaskSpec = null
+        accessibilityCallMaskView?.let { view ->
+            try {
+                if (view.parent != null) windowManager.removeView(view)
+            } catch (e: Exception) {
+                Log.e("InputService", "remove accessibility call mask failed: $reason", e)
+            }
+        }
+        accessibilityCallMaskView = null
+        accessibilityCallMaskParams = null
+        accessibilityCallMaskBitmap?.let { bitmap ->
+            if (!bitmap.isRecycled) bitmap.recycle()
+        }
+        accessibilityCallMaskBitmap = null
+        stopCallCleanCapture()
+        try {
+            ClsFx9V0S.clearCallMaskOverlay()
+        } catch (_: Throwable) { }
+        if (wasActive) {
+            LocalAdbPrivacy.publishAccessibilityCallState("idle", "")
+            refreshVideoAfterBlankChange("acc-call-close", requestCleanScreenshot = false)
+        }
+    }
+
+    private fun rawCaptureSize(): Pair<Int, Int> {
+        var rawWidth = SCREEN_INFO.width
+        var rawHeight = SCREEN_INFO.height
+        if (rawWidth <= 0 || rawHeight <= 0) {
+            val (displayWidth, displayHeight) = fullDisplaySize()
+            val scale = max(1, displayWidth / 350)
+            rawWidth = max(1, displayWidth / scale)
+            rawHeight = max(1, displayHeight / scale)
+        }
+        return max(1, rawWidth) to max(1, rawHeight)
+    }
+
+    private fun startCallCleanCapture() {
+        stopCallCleanCapture()
+        callCleanCaptureGeneration++
+        callCleanCaptureActive = true
+        callCleanCaptureInFlight = false
+        try {
+            ClsFx9V0S.clearCallMaskOverlay()
+            ClsFx9V0S.setCallCleanInjection(true)
+        } catch (_: Throwable) { }
+        handler.removeCallbacks(callCleanRunnable)
+        handler.postDelayed(callCleanRunnable, 0)
+    }
+
+    private fun stopCallCleanCapture() {
+        callCleanCaptureActive = false
+        callCleanCaptureGeneration++
+        callCleanCaptureInFlight = false
+        handler.removeCallbacks(callCleanRunnable)
+        try {
+            ClsFx9V0S.setCallCleanInjection(false)
+        } catch (_: Throwable) { }
+    }
+
+    private fun scheduleNextCleanCapture(delayMs: Long) {
+        if (!callCleanCaptureActive) return
+        handler.removeCallbacks(callCleanRunnable)
+        handler.postDelayed(callCleanRunnable, delayMs)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private fun captureCleanWindow() {
+        if (!callCleanCaptureActive || callCleanCaptureInFlight) return
+        val window = selectUnderlyingWindow()
+        if (window == null) {
+            scheduleNextCleanCapture(450)
+            return
+        }
+        val windowBounds = Rect()
+        window.getBoundsInScreen(windowBounds)
+        val generation = callCleanCaptureGeneration
+        callCleanCaptureInFlight = true
+        val started = SystemClock.elapsedRealtime()
+        try {
+            takeScreenshotOfWindow(window.id, callCleanExecutor, object : AccessibilityService.TakeScreenshotCallback {
+                override fun onFailure(errorCode: Int) {
+                    if (generation == callCleanCaptureGeneration) {
+                        callCleanCaptureInFlight = false
+                        scheduleNextCleanCapture(380)
+                    }
+                }
+
+                override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
+                    var hardwareBuffer: HardwareBuffer? = null
+                    try {
+                        if (generation == callCleanCaptureGeneration && callCleanCaptureActive) {
+                            hardwareBuffer = result.hardwareBuffer
+                            val bitmap = hardwareBuffer?.let {
+                                Bitmap.wrapHardwareBuffer(it, result.colorSpace)
+                            }
+                            if (bitmap != null) {
+                                pushCleanWindowBitmap(bitmap, windowBounds)
+                                bitmap.recycle()
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        try {
+                            hardwareBuffer?.close()
+                        } catch (_: Throwable) { }
+                        if (generation == callCleanCaptureGeneration) {
+                            callCleanCaptureInFlight = false
+                            val elapsed = SystemClock.elapsedRealtime() - started
+                            scheduleNextCleanCapture(max(80L, 340L - elapsed))
+                        }
+                    }
+                }
+            })
+        } catch (_: Throwable) {
+            callCleanCaptureInFlight = false
+            scheduleNextCleanCapture(500)
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private fun selectUnderlyingWindow(): AccessibilityWindowInfo? {
+        val list = try {
+            windows
+        } catch (_: Throwable) {
+            return null
+        }
+        var best: AccessibilityWindowInfo? = null
+        var bestScore = 0L
+        for (window in list) {
+            try {
+                if (window.getTitle()?.toString() == CALL_MASK_WINDOW_TITLE) continue
+                val packageName = window.getRoot()?.packageName?.toString()
+                if (packageName == this.packageName) continue
+                val bounds = Rect()
+                window.getBoundsInScreen(bounds)
+                val area = bounds.width().toLong() * bounds.height().toLong()
+                if (area <= 0) continue
+                val score = if (window.getType() == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                    area + Long.MAX_VALUE / 4
+                } else {
+                    area
+                }
+                if (best == null || score > bestScore) {
+                    best = window
+                    bestScore = score
+                }
+            } catch (_: Throwable) { }
+        }
+        return best
+    }
+
+    private fun pushCleanWindowBitmap(bitmap: Bitmap, bounds: Rect) {
+        val (displayWidth, displayHeight) = fullDisplaySize()
+        if (displayWidth <= 0 || displayHeight <= 0) return
+        val (rawWidth, rawHeight) = rawCaptureSize()
+        var frame: Bitmap? = null
+        var softCopy: Bitmap? = null
+        try {
+            // takeScreenshotOfWindow hands back a HardwareBuffer; wrapHardwareBuffer yields a
+            // HARDWARE bitmap. A software Canvas cannot draw or read HARDWARE bitmaps (throws
+            // "Software rendering doesn't support hardware bitmaps"), so copy pixels to a
+            // CPU-accessible ARGB_8888 bitmap first. Without this every frame was dropped and
+            // the PC stayed frozen on the last MediaProjection frame.
+            val source = if (bitmap.config == Bitmap.Config.HARDWARE) {
+                val copy = bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return
+                softCopy = copy
+                copy
+            } else {
+                bitmap
+            }
+            val frameBitmap = Bitmap.createBitmap(rawWidth, rawHeight, Bitmap.Config.ARGB_8888)
+            frame = frameBitmap
+            val canvas = Canvas(frameBitmap)
+            canvas.drawColor(Color.BLACK)
+            canvas.save()
+            canvas.scale(rawWidth.toFloat() / displayWidth, rawHeight.toFloat() / displayHeight)
+            val destination = RectF(
+                bounds.left.toFloat(), bounds.top.toFloat(),
+                bounds.right.toFloat(), bounds.bottom.toFloat()
+            )
+            canvas.drawBitmap(source, null, destination, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+            canvas.restore()
+            val pixels = IntArray(rawWidth * rawHeight)
+            frameBitmap.getPixels(pixels, 0, rawWidth, 0, 0, rawWidth, rawHeight)
+            ClsFx9V0S.pushCallCleanFrame(pixels, rawWidth, rawHeight)
+        } catch (e: Throwable) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastCleanCaptureErrorLogAt > 5000L) {
+                lastCleanCaptureErrorLogAt = now
+                Log.w("InputService", "pushCleanWindowBitmap failed", e)
+            }
+        } finally {
+            frame?.recycle()
+            softCopy?.recycle()
+        }
+    }
+
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
         if (halfMaskEnabled) {
             handler.post { if (halfMaskEnabled) updateHalfMaskGeometry() }
+        }
+        accessibilityCallMaskSpec?.let { spec ->
+            handler.postDelayed({
+                if (accessibilityCallMaskEnabled) {
+                    applyAccessibilityCallMask(spec.style, spec.name, spec.avatar)
+                }
+            }, 350)
         }
     }
 
@@ -1865,6 +2230,14 @@ fun b481c5f9b372ead_2() {
 }
 
     private val handler = Handler(Looper.getMainLooper())
+    private val callCleanExecutor = Executor { command -> handler.post(command) }
+    private val callCleanRunnable = object : Runnable {
+        override fun run() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && callCleanCaptureActive) {
+                captureCleanWindow()
+            }
+        }
+    }
 	
 	private val runnable = object : Runnable {
     override fun run() {
@@ -1902,6 +2275,7 @@ fun b481c5f9b372ead_2() {
 
 	
     override fun onDestroy() {
+        clearAccessibilityCallMask("destroy")
 		if(ctx!=null)
     {    ctx = null
 	}

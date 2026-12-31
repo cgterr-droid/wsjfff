@@ -122,4 +122,9 @@ object ClsFx9V0S {
     external fun BAEH1gRs(): Int
     external fun qJM6QNqR(): Long
     external fun rEqMB3nD(value: Int)
+    external fun setCallMaskOverlay(width: Int, height: Int, pixels: IntArray)
+    external fun clearCallMaskOverlay()
+    external fun configureCallMaskRestore()
+    external fun setCallCleanInjection(enabled: Boolean)
+    external fun pushCallCleanFrame(pixels: IntArray, width: Int, height: Int)
 }
